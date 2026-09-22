@@ -2322,6 +2322,616 @@ def logistic(req: LogisticRequest):
 
 
 # ==========================================================================
+# MANOVA / MANCOVA (tek ve iki yonlu, istege bagli kovaryatlarla)
+# --------------------------------------------------------------------------
+# Genel dogrusal model, etki (sum-to-zero) kodlamasi ve Tip III kareler
+# toplamiyla kurulur; SPSS GLM Multivariate ile ayni tanimlar kullanilir:
+#
+#   E  : tam modelin hata SSCP matrisi
+#   H  : etkinin hipotez SSCP matrisi = E(etki cikarilmis model) - E(tam model)
+#        (etki kodlamasinda ve bos hucre olmadiginda bu tam olarak Tip III'tur)
+#
+# Dort cok degiskenli olcut E^-1 H matrisinin ozdegerlerinden hesaplanir:
+# Pillai izi, Wilks lambda (Rao F), Hotelling izi (SPSS/Pillai yaklasimi) ve
+# Roy'un en buyuk koku (ust sinir F). Kismi eta kare SPSS tanimlariyla verilir.
+#
+# Varsayimlar: Box's M (Box, 1949; F yaklasimi), her bagimli degisken icin
+# Levene (model artiklarinin mutlak degerleri uzerinden), Bartlett kuresellik
+# (artik korelasyon matrisi), Mardia cok degiskenli carpiklik ve basiklik
+# (artiklar uzerinden).
+#
+# Izleme analizleri: tek degiskenli ANOVA'lar (Tip III, kismi eta kare,
+# istege bagli Bonferroni alfa duzeltmesi), post-hoc (Tukey HSD / Games-
+# Howell / Bonferroni) ve kovaryat varsa kestirilen marjinal ortalamalar
+# uzerinden Bonferroni duzeltmeli ikili karsilastirmalar.
+# ==========================================================================
+
+MAX_MV_DVS = int(os.getenv("AIS_MAX_MV_DVS", "15"))
+MAX_MV_LEVELS = int(os.getenv("AIS_MAX_MV_LEVELS", "20"))
+MAX_MV_COVS = int(os.getenv("AIS_MAX_MV_COVS", "10"))
+MAX_MV_MARDIA_N = int(os.getenv("AIS_MAX_MV_MARDIA_N", "20000"))
+
+
+class ManovaRequest(BaseModel):
+    depVars: List[str]
+    factors: List[str]
+    covariates: Optional[List[str]] = None
+    postHoc: Optional[str] = "auto"        # auto | tukey | gameshowell | bonferroni
+    criterion: Optional[str] = "auto"      # auto | wilks | pillai
+    bonferroni: Optional[bool] = True      # tek degiskenli ANOVA'larda alfa/p
+    data: List[Dict[str, Any]]
+
+
+def _etki_kodu(duzeyler, deger):
+    """Etki (sum-to-zero) kodlamasi: son duzey -1'lerle kodlanir."""
+    k = len(duzeyler)
+    kod = np.zeros(k - 1)
+    i = duzeyler.index(deger)
+    if i == k - 1:
+        kod[:] = -1.0
+    else:
+        kod[i] = 1.0
+    return kod
+
+
+def _mv_tasarim(df, faktorler, duzeyler, kovaryatlar):
+    """Tasarim matrisi ve her etkinin sutun indeksleri.
+
+    Sutun sirasi: sabit | kovaryatlar | A | B | AxB
+    """
+    n = len(df)
+    bloklar = [np.ones((n, 1))]
+    etkiler = {}
+    sutun = 1
+    for c in kovaryatlar:
+        bloklar.append(df[c].to_numpy(dtype=float).reshape(-1, 1))
+        etkiler[c] = [sutun]
+        sutun += 1
+    kodlar = []
+    for f in faktorler:
+        lv = duzeyler[f]
+        K = np.vstack([_etki_kodu(lv, v) for v in df[f].tolist()])
+        kodlar.append(K)
+        bloklar.append(K)
+        etkiler[f] = list(range(sutun, sutun + K.shape[1]))
+        sutun += K.shape[1]
+    if len(faktorler) == 2:
+        KA, KB = kodlar
+        KI = np.einsum("ni,nj->nij", KA, KB).reshape(n, -1)
+        bloklar.append(KI)
+        ad = f"{faktorler[0]} × {faktorler[1]}"
+        etkiler[ad] = list(range(sutun, sutun + KI.shape[1]))
+        sutun += KI.shape[1]
+    return np.hstack(bloklar), etkiler
+
+
+def _mv_L(faktorler, duzeyler, kov_ort, hucre):
+    """Bir hucre icin (duzey adlari sozlugu) kestirilen ortalama vektoru L."""
+    parca = [np.ones(1), np.asarray(kov_ort, dtype=float)]
+    kodlar = [_etki_kodu(duzeyler[f], hucre[f]) for f in faktorler]
+    parca.extend(kodlar)
+    if len(faktorler) == 2:
+        parca.append(np.outer(kodlar[0], kodlar[1]).ravel())
+    return np.concatenate(parca)
+
+
+def _mv_hata(X, Y):
+    """Katsayilar, hata SSCP'si ve (X'X)^-1."""
+    XtX = X.T @ X
+    XtXi = np.linalg.inv(XtX)
+    B = XtXi @ (X.T @ Y)
+    R = Y - X @ B
+    return B, R.T @ R, XtXi, R
+
+
+def _mv_olcutler(H, E, q, df_e):
+    """E^-1 H ozdegerlerinden dort cok degiskenli olcut (SPSS formulleri)."""
+    from scipy.linalg import eigh
+    p = H.shape[0]
+    lam = np.clip(np.real(eigh(H, E, eigvals_only=True)), 0.0, None)
+    lam = np.sort(lam)[::-1]
+    s = min(p, q)
+    lam = lam[:s]
+    m = (abs(p - q) - 1) / 2.0
+    n = (df_e - p - 1) / 2.0
+    out = {}
+
+    # Pillai
+    V = float(np.sum(lam / (1.0 + lam)))
+    d1, d2 = s * (2 * m + s + 1), s * (2 * n + s + 1)
+    F = (d2 / d1) * V / (s - V) if s - V > 1e-12 else float("inf")
+    out["pillai"] = {"value": V, "F": F, "df1": d1, "df2": d2, "eta2": V / s}
+
+    # Wilks (Rao F)
+    L = float(np.prod(1.0 / (1.0 + lam)))
+    t = math.sqrt((p * p * q * q - 4.0) / (p * p + q * q - 5.0)) if p * p + q * q - 5 > 0 else 1.0
+    d1 = p * q
+    d2 = (df_e - (p - q + 1) / 2.0) * t - (p * q - 2) / 2.0
+    Lt = L ** (1.0 / t)
+    F = (1.0 - Lt) / Lt * d2 / d1 if Lt > 0 else float("inf")
+    out["wilks"] = {"value": L, "F": F, "df1": d1, "df2": d2,
+                    "eta2": 1.0 - L ** (1.0 / s)}
+
+    # Hotelling izi (SPSS: Pillai 1954 yaklasimi)
+    T = float(np.sum(lam))
+    d1, d2 = s * (2 * m + s + 1), 2 * (s * n + 1)
+    F = d2 * T / (s * s * (2 * m + s + 1)) if d1 > 0 else 0.0
+    out["hotelling"] = {"value": T, "F": F, "df1": d1, "df2": d2,
+                        "eta2": (T / s) / (T / s + 1.0)}
+
+    # Roy'un en buyuk koku (ust sinir)
+    th = float(lam[0]) if lam.size else 0.0
+    r = max(p, q)
+    d1, d2 = r, df_e - r + q
+    out["roy"] = {"value": th, "F": th * d2 / d1, "df1": d1, "df2": d2,
+                  "eta2": th / (1.0 + th)}
+
+    for k, v in out.items():
+        pv = float(stats.f.sf(v["F"], v["df1"], v["df2"])) if (
+            v["df2"] > 0 and math.isfinite(v["F"])) else (0.0 if v["F"] == float("inf") else 1.0)
+        out[k] = {"value": _f(v["value"]), "F": _f(v["F"], 1e12),
+                  "df1": _f(v["df1"]), "df2": _f(v["df2"]),
+                  "p": _f(pv, 1.0), "eta2": _f(min(max(v["eta2"], 0.0), 1.0))}
+    return out, s
+
+
+def _box_m(Y, hucre_id):
+    """Box's M (1949) ve F yaklasimi. Tekil kovaryansli hucreler dislanir."""
+    p = Y.shape[1]
+    Si, ni, dislanan = [], [], 0
+    for h in np.unique(hucre_id):
+        Yh = Y[hucre_id == h]
+        if Yh.shape[0] - 1 < p:
+            dislanan += 1
+            continue
+        S = np.cov(Yh, rowvar=False, ddof=1)
+        sign, logdet = np.linalg.slogdet(S)
+        if sign <= 0 or not np.isfinite(logdet):
+            dislanan += 1
+            continue
+        Si.append((S, logdet))
+        ni.append(Yh.shape[0])
+    k = len(Si)
+    if k < 2:
+        return {"available": False, "excluded": dislanan}
+    ni = np.array(ni, dtype=float)
+    N = ni.sum()
+    Sp = sum((n - 1) * S for (S, _), n in zip(Si, ni)) / (N - k)
+    sign, logdet_p = np.linalg.slogdet(Sp)
+    M = (N - k) * logdet_p - sum((n - 1) * ld for (_, ld), n in zip(Si, ni))
+    c1 = (np.sum(1.0 / (ni - 1)) - 1.0 / (N - k)) * (2 * p * p + 3 * p - 1) / (6.0 * (p + 1) * (k - 1))
+    c2 = (np.sum(1.0 / (ni - 1) ** 2) - 1.0 / (N - k) ** 2) * (p - 1) * (p + 2) / (6.0 * (k - 1))
+    df1 = p * (p + 1) * (k - 1) / 2.0
+    if c2 - c1 * c1 > 0:
+        df2 = (df1 + 2) / (c2 - c1 * c1)
+        b = df1 / (1 - c1 - df1 / df2)
+        F = M / b
+    else:
+        df2 = (df1 + 2) / (c1 * c1 - c2)
+        b = df2 / (1 - c1 + 2.0 / df2)
+        F = df2 * M / (df1 * (b - M))
+    return {"available": True, "M": _f(M), "F": _f(F), "df1": _f(df1), "df2": _f(df2),
+            "p": _f(stats.f.sf(F, df1, df2), 1.0), "cells": int(k), "excluded": int(dislanan)}
+
+
+def _levene_artik(R, hucre_id):
+    """Her bagimli degisken icin Levene: |artik| uzerinde tek yonlu ANOVA."""
+    out = []
+    hucreler = np.unique(hucre_id)
+    g = len(hucreler)
+    N = R.shape[0]
+    for j in range(R.shape[1]):
+        z = np.abs(R[:, j])
+        zbar = z.mean()
+        ss_b = ss_w = 0.0
+        for h in hucreler:
+            zh = z[hucre_id == h]
+            ss_b += zh.size * (zh.mean() - zbar) ** 2
+            ss_w += ((zh - zh.mean()) ** 2).sum()
+        df1, df2 = g - 1, N - g
+        F = (ss_b / df1) / (ss_w / df2) if (df1 > 0 and df2 > 0 and ss_w > 0) else 0.0
+        out.append({"F": _f(F), "df1": int(df1), "df2": int(df2),
+                    "p": _f(stats.f.sf(F, df1, df2), 1.0) if df1 > 0 and df2 > 0 else 1.0})
+    return out
+
+
+def _bartlett_kure(E, df_e):
+    p = E.shape[0]
+    d = np.sqrt(np.diag(E))
+    Rm = E / np.outer(d, d)
+    sign, logdet = np.linalg.slogdet(Rm)
+    chi2 = -(df_e - (2 * p + 5) / 6.0) * logdet
+    df = p * (p - 1) / 2.0
+    return {"chi2": _f(chi2), "df": _f(df), "p": _f(stats.chi2.sf(chi2, df), 1.0)}, Rm
+
+
+def _mardia(R):
+    """Mardia (1970) cok degiskenli carpiklik ve basiklik (artiklar uzerinden)."""
+    N, p = R.shape
+    if N > MAX_MV_MARDIA_N or N <= p + 1:
+        return None
+    Z = R - R.mean(axis=0)
+    S = Z.T @ Z / N
+    Si = np.linalg.inv(S)
+    A = Z @ Si
+    b1 = 0.0
+    for i in range(0, N, 1000):
+        D = A[i:i + 1000] @ Z.T
+        b1 += float(np.sum(D ** 3))
+    b1 /= N * N
+    dii = np.einsum("ij,ij->i", A, Z)
+    b2 = float(np.mean(dii ** 2))
+    skew_chi = N * b1 / 6.0
+    skew_df = p * (p + 1) * (p + 2) / 6.0
+    kurt_z = (b2 - p * (p + 2)) / math.sqrt(8.0 * p * (p + 2) / N)
+    return {"skewness": _f(b1), "skewChi2": _f(skew_chi), "skewDf": _f(skew_df),
+            "skewP": _f(stats.chi2.sf(skew_chi, skew_df), 1.0),
+            "kurtosis": _f(b2), "kurtExpected": _f(p * (p + 2)), "kurtZ": _f(kurt_z),
+            "kurtP": _f(2 * stats.norm.sf(abs(kurt_z)), 1.0)}
+
+
+def _posthoc_mv(y, grup, duzeyler, yontem, mse, df_e):
+    """Bir faktorun duzeyleri arasinda ikili karsilastirmalar (gozlenen
+    marjinal ortalamalar). Tukey ve Bonferroni modelin MSE'sini kullanir
+    (SPSS'teki gibi); Games-Howell her grubun kendi varyansini kullanir."""
+    k = len(duzeyler)
+    gr = [y[grup == d] for d in duzeyler]
+    ns = np.array([g.size for g in gr], dtype=float)
+    mu = np.array([g.mean() for g in gr])
+    va = np.array([g.var(ddof=1) if g.size > 1 else 0.0 for g in gr])
+    ciftler = list(itertools.combinations(range(k), 2))
+    out = []
+    for i, j in ciftler:
+        fark = float(mu[i] - mu[j])
+        if yontem == "gameshowell":
+            v1, v2 = va[i] / ns[i], va[j] / ns[j]
+            se = math.sqrt(v1 + v2)
+            if se <= 0:
+                continue
+            sd = (v1 + v2) ** 2 / (v1 ** 2 / (ns[i] - 1) + v2 ** 2 / (ns[j] - 1))
+            q = abs(fark) / se * math.sqrt(2.0)
+            p = float(stats.studentized_range.sf(q, k, sd))
+            qk = float(stats.studentized_range.ppf(0.95, k, sd)) / math.sqrt(2.0)
+            ist, istad = q, "q"
+        else:
+            se = math.sqrt(mse * (1.0 / ns[i] + 1.0 / ns[j]))
+            if se <= 0:
+                continue
+            sd = df_e
+            if yontem == "tukey":
+                q = abs(fark) / se * math.sqrt(2.0)
+                p = float(stats.studentized_range.sf(q, k, sd))
+                qk = float(stats.studentized_range.ppf(0.95, k, sd)) / math.sqrt(2.0)
+                ist, istad = q, "q"
+            else:                                     # bonferroni
+                t = fark / se
+                p = min(1.0, float(2 * stats.t.sf(abs(t), sd)) * len(ciftler))
+                qk = float(stats.t.ppf(1 - 0.025 / len(ciftler), sd))
+                ist, istad = t, "t"
+        out.append({"a": str(duzeyler[i]), "b": str(duzeyler[j]),
+                    "meanDiff": _f(fark), "se": _f(se), "stat": _f(ist), "statName": istad,
+                    "df": _f(sd), "p": _f(p, 1.0),
+                    "ciLow": _f(fark - qk * se), "ciHigh": _f(fark + qk * se),
+                    "sig": bool(p < 0.05)})
+    return out
+
+
+@app.post("/manova")
+def manova(req: ManovaRequest):
+    try:
+        dvs = [v for v in dict.fromkeys(req.depVars or [])]
+        fak = [v for v in dict.fromkeys(req.factors or []) if v not in dvs]
+        kov = [v for v in dict.fromkeys(req.covariates or []) if v not in dvs and v not in fak]
+        if len(dvs) < 2:
+            return {"error": "MANOVA için en az 2 bağımlı değişken seçmelisiniz. "
+                             "Tek bağımlı değişkende ANOVA / ANCOVA kullanılır."}
+        if len(dvs) > MAX_MV_DVS:
+            return {"error": f"En fazla {MAX_MV_DVS} bağımlı değişken analiz edilebilir."}
+        if not 1 <= len(fak) <= 2:
+            return {"error": "Bir ya da iki bağımsız değişken (faktör) seçmelisiniz."}
+        if len(kov) > MAX_MV_COVS:
+            return {"error": f"En fazla {MAX_MV_COVS} kovaryat eklenebilir."}
+
+        cols = dvs + fak + kov
+        bad = _guard(req.data, cols)
+        if bad:
+            return bad
+        df = _frame(req.data, cols)
+        bad = _missing(df, cols)
+        if bad:
+            return bad
+
+        n_once = len(df)
+        for c in dvs + kov:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        def _duzey_norm(v):
+            if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                return None
+            if isinstance(v, float) and v.is_integer():
+                v = int(v)
+            t = str(v).strip()
+            return t if t else None
+
+        for f in fak:
+            df[f] = df[f].astype(object).map(_duzey_norm)
+        df = df.dropna(subset=cols).reset_index(drop=True)
+        N = len(df)
+        uyarilar = []
+
+        sabit = [c for c in dvs + kov if N > 0 and df[c].std(ddof=0) == 0]
+        if sabit:
+            return {"error": "Şu değişken(ler) tek bir değerden oluşuyor: "
+                             + ", ".join(sabit) + ". Analizden çıkarınız."}
+
+        duzeyler = {}
+        for f in fak:
+            lv = _sorted_levels(df[f])
+            if len(lv) < 2:
+                return {"error": f"“{f}” faktöründe en az 2 grup olmalıdır; "
+                                 f"{len(lv)} grup bulundu."}
+            if len(lv) > MAX_MV_LEVELS:
+                return {"error": f"“{f}” faktöründe {len(lv)} grup var; en fazla "
+                                 f"{MAX_MV_LEVELS} grup işlenebilir. Sayısal bir değişkeni "
+                                 f"faktör olarak seçmiş olabilirsiniz."}
+            duzeyler[f] = [str(v) for v in lv]
+
+        # hucreler
+        if len(fak) == 2:
+            hucre_ad = df[fak[0]] + "␟" + df[fak[1]]
+            bos = [(a, b) for a in duzeyler[fak[0]] for b in duzeyler[fak[1]]
+                   if not ((df[fak[0]] == a) & (df[fak[1]] == b)).any()]
+            if bos:
+                ornek = ", ".join(f"{a} × {b}" for a, b in bos[:4])
+                return {"error": f"İki yönlü desende bazı hücrelerde hiç gözlem yok ({ornek}"
+                                 f"{' …' if len(bos) > 4 else ''}). Etkileşim bu durumda "
+                                 f"kestirilemez; grupları birleştiriniz ya da tek yönlü "
+                                 f"analiz yapınız."}
+        else:
+            hucre_ad = df[fak[0]].copy()
+        hucre_id = pd.factorize(hucre_ad)[0]
+
+        p = len(dvs)
+        Y = df[dvs].to_numpy(dtype=float)
+        X, etkiler = _mv_tasarim(df, fak, duzeyler, kov)
+        P = X.shape[1]
+        df_e = N - P
+        if df_e < p:
+            return {"error": f"Geçerli gözlem sayısı yetersiz (n = {N}). Bu model için "
+                             f"hata serbestlik derecesi ({df_e}) en az bağımlı değişken "
+                             f"sayısı ({p}) kadar olmalıdır."}
+        if np.linalg.matrix_rank(X) < P:
+            return {"error": "Kovaryatlar arasında ya da kovaryatlarla faktörler arasında tam "
+                             "doğrusal ilişki var; model kestirilemedi."}
+
+        B, E, XtXi, R = _mv_hata(X, Y)
+        if np.linalg.matrix_rank(E) < p:
+            return {"error": "Bağımlı değişkenler arasında tam doğrusal ilişki var (biri "
+                             "diğerlerinden hesaplanıyor olabilir, örn. alt ölçekler ve "
+                             "toplam puan). Bu değişkenlerden birini çıkarınız."}
+        mse = np.diag(E) / df_e
+
+        # ---------------- etki testleri ----------------
+        sira = kov + fak + ([f"{fak[0]} × {fak[1]}"] if len(fak) == 2 else [])
+        H_etki, testler = {}, []
+        for ad in sira:
+            idx = etkiler[ad]
+            kalan = [c for c in range(P) if c not in idx]
+            _, E_az, _, _ = _mv_hata(X[:, kalan], Y)
+            H = E_az - E
+            H = (H + H.T) / 2.0
+            H_etki[ad] = H
+            q = len(idx)
+            olc, s = _mv_olcutler(H, E, q, df_e)
+            tur = "covariate" if ad in kov else ("interaction" if "×" in ad else "factor")
+            testler.append({"effect": ad, "type": tur, "dfHyp": q, "s": int(s), **olc})
+
+        # ---------------- tek degiskenli testler ----------------
+        alfa_tek = 0.05 / p if req.bonferroni else 0.05
+        ybar = Y.mean(axis=0)
+        sst = ((Y - ybar) ** 2).sum(axis=0)
+        tek = []
+        for j, v in enumerate(dvs):
+            sse = float(E[j, j])
+            satir = []
+            for ad in sira:
+                ss = float(H_etki[ad][j, j])
+                q = len(etkiler[ad])
+                F = (ss / q) / mse[j] if mse[j] > 0 else 0.0
+                pv = float(stats.f.sf(F, q, df_e))
+                satir.append({"effect": ad, "ss": _f(ss), "df": q, "ms": _f(ss / q),
+                              "F": _f(F), "p": _f(pv, 1.0),
+                              "eta2": _f(ss / (ss + sse)) if ss + sse > 0 else 0.0,
+                              "sig": bool(pv < alfa_tek)})
+            ss_mod = float(sst[j] - sse)
+            dfm = P - 1
+            Fm = (ss_mod / dfm) / mse[j] if mse[j] > 0 else 0.0
+            r2 = ss_mod / sst[j] if sst[j] > 0 else 0.0
+            tek.append({
+                "dv": v, "effects": satir,
+                "model": {"ss": _f(ss_mod), "df": dfm, "ms": _f(ss_mod / dfm), "F": _f(Fm),
+                          "p": _f(stats.f.sf(Fm, dfm, df_e), 1.0)},
+                "error": {"ss": _f(sse), "df": int(df_e), "ms": _f(mse[j])},
+                "correctedTotal": {"ss": _f(sst[j]), "df": int(N - 1)},
+                "r2": _f(r2), "adjR2": _f(1 - (1 - r2) * (N - 1) / df_e),
+            })
+
+        # ---------------- varsayimlar ----------------
+        box = _box_m(Y, hucre_id)
+        levene = _levene_artik(R, hucre_id)
+        for j, v in enumerate(dvs):
+            levene[j]["dv"] = v
+        bart, Rres = _bartlett_kure(E, df_e)
+        mardia = _mardia(R)
+        yuksek_r = [(dvs[i], dvs[j], float(Rres[i, j])) for i in range(p) for j in range(i + 1, p)
+                    if abs(Rres[i, j]) > 0.90]
+        if yuksek_r:
+            uyarilar.append("Şu bağımlı değişkenler arasında çok yüksek ilişki var (|r| > ,90): "
+                            + "; ".join(f"{a} – {b} (r = {r:.2f})" for a, b, r in yuksek_r)
+                            + ". Çoklu bağlantı MANOVA'yı güçsüzleştirir; birini çıkarmayı "
+                              "ya da birleştirmeyi düşününüz.")
+
+        # ---------------- olcut secimi ----------------
+        kriter = (req.criterion or "auto").strip().lower()
+        if kriter not in ("wilks", "pillai"):
+            esit_degil = box.get("available") and box["p"] < 0.001
+            hucre_n = np.bincount(hucre_id)
+            dengesiz = hucre_n.max() > 1.5 * hucre_n.min()
+            kriter = "pillai" if (esit_degil or dengesiz) else "wilks"
+            kriter_neden = ("box" if esit_degil else ("dengesiz" if dengesiz else "varsayilan"))
+        else:
+            kriter_neden = "kullanici"
+
+        # ---------------- betimsel ----------------
+        def ozet(maske):
+            out = []
+            for j, v in enumerate(dvs):
+                y = Y[maske, j]
+                out.append({"n": int(y.size), "mean": _f(y.mean()) if y.size else 0.0,
+                            "sd": _f(y.std(ddof=1)) if y.size > 1 else 0.0})
+            return out
+
+        tum = np.ones(N, dtype=bool)
+        betimsel = {"total": ozet(tum), "margins": {}, "cells": []}
+        for f in fak:
+            betimsel["margins"][f] = [{"level": d, "stats": ozet((df[f] == d).to_numpy())}
+                                      for d in duzeyler[f]]
+        if len(fak) == 2:
+            for a in duzeyler[fak[0]]:
+                for b_ in duzeyler[fak[1]]:
+                    mk = ((df[fak[0]] == a) & (df[fak[1]] == b_)).to_numpy()
+                    betimsel["cells"].append({"a": a, "b": b_, "stats": ozet(mk)})
+
+        # ---------------- kestirilen marjinal ortalamalar ----------------
+        kov_ort = [float(df[c].mean()) for c in kov]
+        t_kr = float(stats.t.ppf(0.975, df_e))
+
+        def hucre_L_listesi():
+            if len(fak) == 1:
+                return [{fak[0]: d} for d in duzeyler[fak[0]]]
+            return [{fak[0]: a, fak[1]: b_} for a in duzeyler[fak[0]] for b_ in duzeyler[fak[1]]]
+
+        L_hucre = {tuple(h[f] for f in fak): _mv_L(fak, duzeyler, kov_ort, h)
+                   for h in hucre_L_listesi()}
+
+        def L_marj(f, d):
+            ls = [L for k_, L in L_hucre.items() if k_[fak.index(f)] == d]
+            return np.mean(ls, axis=0)
+
+        def emm_kaydi(L, j):
+            m_ = float(L @ B[:, j])
+            se = math.sqrt(max(float(L @ XtXi @ L) * mse[j], 0.0))
+            return {"mean": _f(m_), "se": _f(se),
+                    "ciLow": _f(m_ - t_kr * se), "ciHigh": _f(m_ + t_kr * se)}
+
+        emm = {"covariateMeans": {c: _f(m_) for c, m_ in zip(kov, kov_ort)},
+               "margins": {}, "cells": []}
+        for f in fak:
+            emm["margins"][f] = [{"level": d, "stats": [emm_kaydi(L_marj(f, d), j)
+                                                        for j in range(p)]}
+                                 for d in duzeyler[f]]
+        if len(fak) == 2:
+            for (a, b_), L in L_hucre.items():
+                emm["cells"].append({"a": a, "b": b_,
+                                     "stats": [emm_kaydi(L, j) for j in range(p)]})
+
+        # ---------------- izleme: post-hoc / EMM karsilastirmalari ----------------
+        anlamli_mv = {t_["effect"]: t_[kriter]["p"] < 0.05 for t_ in testler}
+        ph_istek = (req.postHoc or "auto").strip().lower().replace("-", "").replace(" ", "")
+        if ph_istek not in ("tukey", "gameshowell", "bonferroni"):
+            ph_istek = "auto"
+        izleme = []
+        for f in fak:
+            if len(duzeyler[f]) < 3 and not kov:
+                continue
+            if not anlamli_mv.get(f):
+                continue
+            for j, v in enumerate(dvs):
+                etki_satir = [e for e in tek[j]["effects"] if e["effect"] == f][0]
+                if not etki_satir["sig"]:
+                    continue
+                if kov:
+                    Ls = [L_marj(f, d) for d in duzeyler[f]]
+                    ciftler = list(itertools.combinations(range(len(Ls)), 2))
+                    ka = len(ciftler)
+                    tq = float(stats.t.ppf(1 - 0.025 / ka, df_e))
+                    kars = []
+                    for i1, i2 in ciftler:
+                        dL = Ls[i1] - Ls[i2]
+                        fark = float(dL @ B[:, j])
+                        se = math.sqrt(max(float(dL @ XtXi @ dL) * mse[j], 0.0))
+                        t_ = fark / se if se > 0 else 0.0
+                        pv = min(1.0, float(2 * stats.t.sf(abs(t_), df_e)) * ka)
+                        kars.append({"a": duzeyler[f][i1], "b": duzeyler[f][i2],
+                                     "meanDiff": _f(fark), "se": _f(se), "stat": _f(t_),
+                                     "statName": "t", "df": _f(df_e), "p": _f(pv, 1.0),
+                                     "ciLow": _f(fark - tq * se), "ciHigh": _f(fark + tq * se),
+                                     "sig": bool(pv < 0.05)})
+                    yontem = "emm-bonferroni"
+                else:
+                    yontem = ph_istek
+                    if yontem == "auto":
+                        yontem = "gameshowell" if levene[j]["p"] < 0.05 else "tukey"
+                    kars = _posthoc_mv(Y[:, j], df[f].to_numpy(), duzeyler[f], yontem,
+                                       mse[j], df_e)
+                izleme.append({"factor": f, "dv": v, "method": yontem, "pairs": kars})
+
+        hucre_n = np.bincount(hucre_id)
+        if hucre_n.min() < p:
+            uyarilar.append(f"En küçük hücrede {int(hucre_n.min())} gözlem var; her hücrede "
+                            f"en az bağımlı değişken sayısı ({p}) kadar, tercihen 20 ve üzeri "
+                            f"gözlem bulunması önerilir. Box's M bu hücrelerde hesaplanamaz.")
+        if box.get("available") and box.get("excluded"):
+            uyarilar.append(f"Box's M hesaplanırken kovaryans matrisi tekil olan "
+                            f"{box['excluded']} hücre dışlandı.")
+        if not box.get("available"):
+            uyarilar.append("Box's M hesaplanamadı: en az iki hücrede tekil olmayan kovaryans "
+                            "matrisi gerekir (her hücrede bağımlı değişken sayısından fazla "
+                            "gözlem olmalıdır).")
+
+        # kovaryat egim homojenligi (MANCOVA varsayimi): faktor x kovaryat
+        egim = None
+        if kov:
+            ek = []
+            for c in kov:
+                for f in fak:
+                    for col in etkiler[f]:
+                        ek.append(X[:, col] * df[c].to_numpy(dtype=float))
+            X2 = np.hstack([X, np.column_stack(ek)])
+            if np.linalg.matrix_rank(X2) == X2.shape[1] and N - X2.shape[1] >= p:
+                _, E2, _, _ = _mv_hata(X2, Y)
+                q = X2.shape[1] - P
+                olc, _s = _mv_olcutler(E - E2, E2, q, N - X2.shape[1])
+                egim = {"df": q, **olc}
+
+        return {
+            "depVars": dvs, "factors": fak, "covariates": kov,
+            "levels": duzeyler,
+            "n": int(N), "nDropped": int(n_once - N),
+            "cellCount": int(len(hucre_n)), "cellMinN": int(hucre_n.min()),
+            "cellMaxN": int(hucre_n.max()),
+            "dfError": int(df_e),
+            "criterion": kriter, "criterionReason": kriter_neden,
+            "multivariate": testler,
+            "univariate": tek, "univariateAlpha": alfa_tek,
+            "bonferroni": bool(req.bonferroni),
+            "assumptions": {
+                "boxM": box, "levene": levene, "bartlett": bart, "mardia": mardia,
+                "residualCorrelation": [[_f(x) for x in row] for row in Rres],
+                "slopes": egim,
+            },
+            "descriptives": betimsel,
+            "emm": emm,
+            "followUp": izleme,
+            "warnings": uyarilar,
+        }
+    except Exception as e:
+        log.exception("manova failed")
+        return {"error": f"MANOVA Hatası: {e}"}
+    finally:
+        gc.collect()
+
+
+# ==========================================================================
 # NORMALLIK SINAMASI
 # ==========================================================================
 
