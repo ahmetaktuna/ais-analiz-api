@@ -120,7 +120,7 @@ def fit_all(pnl: Panel, effects="entity", cov_type="clustered"):
         "r2": f(fe.rsquared), "r2Within": f(fe.rsquared_within),
         "r2Between": f(fe.rsquared_between), "r2Overall": f(fe.rsquared_overall),
         "F": f(fe.f_statistic.stat), "pF": f(fe.f_statistic.pval),
-        "dfModel": int(fe.df_model), "dfResid": int(fe.df_resid),
+        "dfModel": int(fe.f_statistic.df), "dfResid": int(fe.df_resid),
         "nobs": int(fe.nobs),
         "rmse": f(np.sqrt(float((fe.resids.values ** 2).mean()))),
         "sigmaU": f(float(np.std(fe.estimated_effects.values.ravel(), ddof=1))),

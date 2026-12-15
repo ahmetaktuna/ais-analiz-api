@@ -370,5 +370,5 @@ def run_all(pnl: Panel, trend="c", lags="auto", maxlag=2, mc_reps=300,
         "note": ("Tüm seriler I(1) olduğundan eşbütünleşme analizi uygundur."
                  if all_i1 else
                  "Seriler farklı bütünleşme derecelerine sahip; klasik eşbütünleşme "
-                 "testleri yerine ARDL sınır testi yaklaşımı değerlendirilmelidir."),
+                 "testleri yerine Panel ARDL (MG/PMG) yaklaşımı değerlendirilmelidir."),
     }

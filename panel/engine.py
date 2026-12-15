@@ -14,7 +14,7 @@ from .utils import budget_truncated, f, mc_draws, safe, set_time_budget
 
 ENGINE = {
     "name": "AIS Akademi Panel Veri Analizi Motoru",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "python": "3.11",
     "libraries": ["NumPy", "pandas", "SciPy", "statsmodels", "linearmodels"],
 }
@@ -642,7 +642,8 @@ def build_narrative(res, pnl: Panel):
                     f"φ = {_fmt(ec['B'])} ({_p(ec.get('p'))}) olarak hesaplanmıştır. "
                     + ("Katsayının negatif ve istatistiksel olarak anlamlı olması, "
                        "kısa dönemde ortaya çıkan sapmaların uzun dönem dengesine "
-                       "doğru düzeltildiğini göstermektedir."
+                       "doğru düzeltildiğine işaret etmektedir; ancak bu yorum yalnızca "
+                       "eşbütünleşme testleri uzun dönemli ilişkiyi destekliyorsa geçerlidir."
                        if (ec['B'] < 0 and _sig(ec.get('p')))
                        else "Katsayının beklenen işaret ve anlamlılığı taşımaması, "
                             "uzun dönem denge ilişkisinin zayıf olduğuna işaret etmektedir."))
