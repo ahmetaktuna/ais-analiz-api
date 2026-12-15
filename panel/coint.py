@@ -38,7 +38,8 @@ def _pedroni_raw(units, det="c", lags=1):
     sum_e2lag_L = 0.0          # sum L^-2 e_{t-1}^2
     sum_num_rho = 0.0          # sum L^-2 (e_{t-1} de_t - lambda)
     grp_rho, grp_pp, grp_adf = [], [], []
-    sig2_list = []
+    sig2_list = []             # sigma_i^2 / L_i^2 (olcekten bagimsiz)
+    s2star_list = []           # s*_i^2 / L_i^2
     sum_e2lag_star = 0.0
     sum_num_adf = 0.0
     used = 0
@@ -89,7 +90,7 @@ def _pedroni_raw(units, det="c", lags=1):
         sig2i = s2i + 2.0 * lam
         if sig2i <= 0:
             continue
-        sig2_list.append(sig2i)
+        sig2_list.append(sig2i / L2)
 
         num_i = float(elag @ de) - n_u * lam
         sum_e2lag_L += den_i / L2
@@ -121,6 +122,7 @@ def _pedroni_raw(units, det="c", lags=1):
         den_s = float(elag_s @ elag_s)
         if den_s <= 0 or s2star <= 0:
             continue
+        s2star_list.append(s2star / L2)
         sum_e2lag_star += den_s / L2
         sum_num_adf += float(elag_s @ Y) / L2
         grp_adf.append(float(elag_s @ Y) / np.sqrt(s2star * den_s))
@@ -131,14 +133,17 @@ def _pedroni_raw(units, det="c", lags=1):
         return None
 
     N = used
+    # Pay ve paydadaki toplamlar L_i^-2 ile agirliklidir; havuzlanmis varyans da
+    # ayni bicimde normallestirilmezse panel PP/ADF verinin olcu birimine baglanir.
     s2_bar = float(np.mean(sig2_list))
+    s2star_bar = float(np.mean(s2star_list))
     out = {
         "panel_v": (used ** 1.5) * (np.mean([u[0].size for u in units]) ** 2) / sum_e2lag_L
         if sum_e2lag_L > 0 else np.nan,
         "panel_rho": sum_num_rho / sum_e2lag_L * np.sqrt(N) *
         float(np.mean([u[0].size for u in units])),
         "panel_pp": sum_num_rho / np.sqrt(s2_bar * sum_e2lag_L),
-        "panel_adf": sum_num_adf / np.sqrt(s2_bar * sum_e2lag_star),
+        "panel_adf": sum_num_adf / np.sqrt(s2star_bar * sum_e2lag_star),
         "group_rho": float(np.sum(grp_rho)) / np.sqrt(N) if grp_rho else np.nan,
         "group_pp": float(np.sum(grp_pp)) / np.sqrt(N) if grp_pp else np.nan,
         "group_adf": float(np.sum(grp_adf)) / np.sqrt(N) if grp_adf else np.nan,
@@ -253,7 +258,7 @@ def kao(pnl: Panel, lags=1):
 
     # havuzlanmis ADF regresyonu (artiklar uzerinde)
     Y, L, D = [], [], []
-    dx_all, u_all = [], []
+    dx_all, dy_all = [], []
     for u in np.unique(gid):
         m = gid == u
         ei = e[m]
@@ -269,8 +274,10 @@ def kao(pnl: Panel, lags=1):
         else:
             Y.append(de); L.append(elag)
             D.append(np.zeros((de.size, 0)))
+        # Kao (1999): w_it = (u_it, e_it)' sifir hipotezi altindaki *yeniliklerdir*,
+        # yani Dy ve Dx. Duzey artiklar H0 altinda I(1) oldugundan kullanilamaz.
         dx_all.append(np.diff(X[m], axis=0))
-        u_all.append(ei[1:])
+        dy_all.append(np.diff(y[m]))
     if len(Y) < 2:
         return None
     Yv = np.concatenate(Y)
@@ -284,14 +291,14 @@ def kao(pnl: Panel, lags=1):
     t_adf = float(r.tstat[0])
 
     # uzun donem kovaryanslar
-    n_l = min(len(u_all), len(dx_all))
-    U = np.concatenate([u_all[i] for i in range(n_l)])
-    DX = np.vstack([dx_all[i] for i in range(n_l)])
-    n = min(U.size, DX.shape[0])
-    M = np.column_stack([U[:n], DX[:n]])
-    S = M.T @ M / n
-    Om = newey_west_lrcov(M, _nw_lags(n))
-    k = DX.shape[1]
+    # Kovaryanslar birim bazinda hesaplanip ortalanir; seriler uc uca eklenmez.
+    S, Om = 0.0, 0.0
+    for dyi, dxi in zip(dy_all, dx_all):
+        Mi = np.column_stack([dyi, dxi])
+        Mi = Mi - Mi.mean(axis=0)
+        S = S + Mi.T @ Mi / Mi.shape[0]
+        Om = Om + newey_west_lrcov(Mi, _nw_lags(Mi.shape[0]))
+    S, Om = S / len(dy_all), Om / len(dy_all)
     s_uu, s_ux, s_xx = S[0, 0], S[0, 1:], S[1:, 1:]
     o_uu, o_ux, o_xx = Om[0, 0], Om[0, 1:], Om[1:, 1:]
     try:
@@ -531,7 +538,8 @@ def group_fmols(pnl: Panel):
     return {"name": "Grup Ortalaması FMOLS (Pedroni, 2001)",
             "N": N,
             "coeffs": [{"name": v, "B": f(bbar[j]), "SE": f(se_group[j]),
-                        "t": f(tbar[j]), "p": f(pv[j]), "sig": star(pv[j])}
+                        "t": f(tbar[j]), "p": f(pv[j]), "sig": star(pv[j]),
+                        "signConflict": bool(bbar[j] * tbar[j] < 0)}
                        for j, v in enumerate(pnl.indep)]}
 
 
@@ -586,7 +594,8 @@ def group_dols(pnl: Panel, leads=1, lags=1):
     return {"name": f"Grup Ortalaması DOLS (öncül={leads}, gecikme={lags})",
             "N": N,
             "coeffs": [{"name": v, "B": f(bbar[j]), "SE": f(se_group[j]),
-                        "t": f(tbar[j]), "p": f(pv[j]), "sig": star(pv[j])}
+                        "t": f(tbar[j]), "p": f(pv[j]), "sig": star(pv[j]),
+                        "signConflict": bool(bbar[j] * tbar[j] < 0)}
                        for j, v in enumerate(pnl.indep)]}
 
 

@@ -1,6 +1,7 @@
 """Ana orkestrasyon: istek sozlugu -> tam analiz sonucu."""
 from __future__ import annotations
 
+import re
 import time
 import traceback
 
@@ -13,7 +14,7 @@ from .utils import budget_truncated, f, mc_draws, safe, set_time_budget
 
 ENGINE = {
     "name": "AIS Akademi Panel Veri Analizi Motoru",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "python": "3.11",
     "libraries": ["NumPy", "pandas", "SciPy", "statsmodels", "linearmodels"],
 }
@@ -203,8 +204,24 @@ def analyze(payload: dict) -> dict:
     # ---------------- Nedensellik ----------------
     if mods.get("causality"):
         try:
+            # "auto": butunlesme derecesine gore fark al; "level": hicbirini;
+            # "diff": tumunu birinci farkta kullan
+            mode = str(opts.get("causalityTransform", "auto"))
+            orders = None
+            if mode == "diff":
+                orders = {v: "I(1)" for v in pnl.vars}
+            elif mode == "auto":
+                orders = (res.get("unitRoot") or {}).get("orders")
+                if not orders:
+                    src = pnl if pnl.balanced else pnl.balanced_subset()
+                    # Monte Carlo gerektirmeyen testlerle hizli siniflama
+                    orders = unitroot.run_all(
+                        src, trend=opts.get("urTrend", "c"),
+                        lags=opts.get("urLags", "auto"),
+                        maxlag=int(opts.get("urMaxLag", 2)), mc_reps=mc,
+                        tests=("ips", "fisher_adf", "fisher_pp", "hadri"))["orders"]
             res["causality"] = causality.run_all(
-                pnl, lags=int(opts.get("causalityLags", 1)),
+                pnl, lags=int(opts.get("causalityLags", 1)), orders=orders,
                 include_pooled=bool(opts.get("pooledGranger", True)))
         except Exception as exc:
             res["errors"]["causality"] = str(exc)
@@ -224,6 +241,17 @@ def analyze(payload: dict) -> dict:
                 p=int(opts.get("ardlP", 1)), q=int(opts.get("ardlQ", 1)))
         except Exception as exc:
             res["errors"]["dynamic"] = str(exc)
+
+    for nm in ("fmols", "dols"):
+        bad = [c["name"] for c in ((res.get("cointegration") or {}).get(nm) or {})
+               .get("coeffs", []) if c.get("signConflict")]
+        if bad:
+            res["warnings"].append(
+                f"{nm.upper()}: {_liste(bad)} için ortalama katsayı ile grup t "
+                "istatistiğinin işareti farklıdır (birimler arası heterojenlik); "
+                "bu katsayıların anlamlılığı yorumlanmamalıdır.")
+    for w in ((res.get("dynamic") or {}).get("gmm") or {}).get("warnings", []):
+        res["warnings"].append(w)
 
     if budget_truncated():
         res["warnings"].append(
@@ -323,6 +351,21 @@ def _liste(xs, son=" ve "):
     return ", ".join(xs[:-1]) + son + xs[-1]
 
 
+def _is_log(name):
+    s = str(name).strip()
+    return bool(re.match(r"^(ln|log)([A-Z_ (]|$)", s)) or s.startswith(("LN", "LOG"))
+
+
+def _effect_text(x, y, b):
+    """Katsayi yorumu: log-log -> esneklik; nedensel dil kullanilmaz."""
+    yon = "artışla" if b > 0 else "azalışla"
+    if _is_log(x) and _is_log(y):
+        return (f" Buna göre {x} ile ölçülen değişkendeki %1'lik artış, {y} ile "
+                f"ölçülen değişkende ortalama %{_fmt(abs(b))} {yon} ilişkilidir.")
+    return (f" Buna göre {x} değişkenindeki bir birimlik artış, {y} değişkeninde "
+            f"ortalama {_fmt(abs(b))} birimlik {yon} ilişkilidir.")
+
+
 def build_narrative(res, pnl: Panel):
     """APA formatinda Turkce yorum paragraflari uretir."""
     n = {}
@@ -335,8 +378,9 @@ def build_narrative(res, pnl: Panel):
         f"{m['nobs']} gözlemden oluşan "
         f"{'dengeli' if m['balanced'] else 'dengesiz'} panel veri seti kullanılmıştır. "
         f"Analiz döneminin {m['timeStart']}–{m['timeEnd']} aralığını kapsadığı, "
-        f"birim başına gözlem sayısının {m['tMin']} ile {m['tMax']} arasında değiştiği "
-        f"görülmektedir. Araştırmanın bağımlı değişkeni {dep}, bağımsız "
+        + (f"her birim için {m['tMin']} gözlem bulunduğu " if m['tMin'] == m['tMax'] else
+           f"birim başına gözlem sayısının {m['tMin']} ile {m['tMax']} arasında değiştiği ")
+        + f"görülmektedir. Araştırmanın bağımlı değişkeni {dep}, bağımsız "
         f"değişken{'i' if len(indep) == 1 else 'leri'} ise {ind_txt} olarak "
         f"belirlenmiştir."
     )
@@ -406,10 +450,7 @@ def build_narrative(res, pnl: Panel):
                 f"bu değişkenin {dep} üzerinde istatistiksel olarak {anlam}"
                 f"{' ve ' + yon if anlam == 'anlamlı' else ''} bir etkisinin bulunduğu "
                 f"görülmektedir."
-                + (f" Buna göre {c['name']} değişkenindeki bir birimlik artış, "
-                   f"{dep} değişkeninde ortalama {_fmt(abs(c['B']))} birimlik "
-                   f"{'artışa' if (c['B'] or 0) > 0 else 'azalışa'} yol açmaktadır."
-                   if anlam == "anlamlı" else ""))
+                + (_effect_text(c["name"], dep, c["B"] or 0) if anlam == "anlamlı" else ""))
         if sig:
             lines.append(
                 f"Sonuç olarak {_liste([c['name'] for c in sig])} "
@@ -460,8 +501,11 @@ def build_narrative(res, pnl: Panel):
         if d.get("issues"):
             parts.append(
                 f"Tespit edilen {_liste(d['issues'])} sorun"
-                f"{'u' if len(d['issues']) == 1 else 'ları'} nedeniyle model "
-                f"{d['recommendedSE']} ile yeniden tahmin edilmiştir.")
+                f"{'u' if len(d['issues']) == 1 else 'ları'} nedeniyle "
+                f"{d['recommendedSE']} "
+                + ("kullanılmıştır." if (b or {}).get("covType") == d.get("recommendedSEKey")
+                   else "önerilmektedir; bu hatalarla hesaplanan sonuçlar standart hata "
+                        "karşılaştırma tablosunda sunulmuştur."))
         else:
             parts.append("Tanılayıcı testler sonucunda modelin klasik varsayımları "
                          "karşıladığı görülmüştür.")
@@ -510,8 +554,12 @@ def build_narrative(res, pnl: Panel):
                      + ("eşbütünleşme ilişkisinin bulunduğu"
                         if o["cointegrated"] else "eşbütünleşme ilişkisinin bulunmadığı")
                      + " sonucuna ulaşılmıştır.")
-        if ci.get("fmols"):
-            cs = [c for c in ci["fmols"]["coeffs"] if c["p"] is not None and c["p"] < 0.05]
+        if ci.get("fmols") and not o["cointegrated"]:
+            parts.append("Eşbütünleşme desteklenmediğinden FMOLS ve DOLS katsayıları "
+                         "uzun dönem etkisi olarak yorumlanmamalıdır.")
+        elif ci.get("fmols"):
+            cs = [c for c in ci["fmols"]["coeffs"] if c["p"] is not None and c["p"] < 0.05
+                  and not c.get("signConflict")]
             if cs:
                 parts.append(
                     "Grup ortalaması FMOLS tahmincisi ile elde edilen uzun dönem "
@@ -524,10 +572,13 @@ def build_narrative(res, pnl: Panel):
     # ---- nedensellik
     ca = res.get("causality")
     if ca and ca.get("summary"):
-        parts = [f"Değişkenler arasındaki nedensellik ilişkileri, yatay kesit "
-                 f"bağımlılığına ve heterojenliğe uygun olan Dumitrescu-Hurlin (2012) "
+        parts = [f"Değişkenler arasındaki nedensellik ilişkileri, birimler arası "
+                 f"heterojenliğe izin veren Dumitrescu-Hurlin (2012) "
                  f"panel nedensellik testi ile {ca['lags']} gecikme uzunluğunda "
                  f"sınanmıştır."]
+        if ca.get("differenced"):
+            parts.append(f"Düzeyde durağan olmayan {_liste(ca['differenced'])} "
+                         f"birinci farkı alınarak kullanılmıştır.")
         for s in ca["summary"]:
             if s["relation"] == "Nedensellik yok":
                 continue
@@ -551,9 +602,14 @@ def build_narrative(res, pnl: Panel):
                 f"fark GMM tahmincisi {g.get('stepShort', 'iki aşamalı')} "
                 f"biçimde kullanılmıştır. "
                 f"Bağımlı değişkenin gecikmeli değerine ait katsayı "
-                f"{_fmt(rho)} olarak hesaplanmış; bu bulgu {dep} değişkeninin "
-                f"{'yüksek' if abs(rho or 0) > 0.6 else 'orta' if abs(rho or 0) > 0.3 else 'düşük'} "
-                f"düzeyde kalıcılık (persistence) gösterdiğine işaret etmektedir.")
+                f"{_fmt(rho)} olarak hesaplanmış; "
+                + (f"bu değer Sabit Etkiler ve Havuzlanmış EKK tahminlerinin oluşturduğu "
+                   f"makul aralığın dışında kaldığından GMM sonuçları güvenilir kabul "
+                   f"edilmemelidir."
+                   if g.get("persistenceOk") is False else
+                   f"bu bulgu {dep} değişkeninin "
+                   f"{'yüksek' if (rho or 0) > 0.6 else 'orta' if (rho or 0) > 0.3 else 'düşük'} "
+                   f"düzeyde kalıcılık (persistence) gösterdiğine işaret etmektedir."))
             sg = g.get("hansen") or g.get("sargan")
             if sg and sg.get("p") is not None:
                 parts.append(
@@ -569,7 +625,8 @@ def build_narrative(res, pnl: Panel):
                     f"{_p(ar2['p'])} sonucunu vermiş; ikinci derece otokorelasyonun "
                     f"{'bulunmadığı' if ar2['p'] > 0.05 else 'bulunduğu'} tespit edilmiştir.")
         ar = dy.get("ardl") or {}
-        best = ar.get("pmg") or ar.get("mg")
+        mg_secildi = str((ar.get("hausman") or {}).get("decision", "")).startswith("MG")
+        best = (ar.get("mg") if mg_secildi else None) or ar.get("pmg") or ar.get("mg")
         if best:
             hs = ar.get("hausman")
             if hs:

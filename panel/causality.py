@@ -51,12 +51,20 @@ def _unit_wald(y, x, K):
             "p": float(stats.f.sf(F, K, r.df_resid))}
 
 
-def dumitrescu_hurlin(pnl: Panel, cause, effect, K=1):
+def _prep(g, var, diff):
+    """Seriyi analiz formuna getirir: I(1) ise birinci fark; boylar esitlenir."""
+    v = g[var].to_numpy(float)
+    if not diff:
+        return v
+    return np.diff(v) if diff.get(var) else v[1:]
+
+
+def dumitrescu_hurlin(pnl: Panel, cause, effect, K=1, diff=None):
     """Dumitrescu & Hurlin (2012) heterojen panel nedensellik testi."""
     Ws, Ts, det = [], [], []
     for u, g in pnl.df.groupby(pnl.id_var, sort=False, observed=True):
-        y = g[effect].to_numpy(float)
-        x = g[cause].to_numpy(float)
+        y = _prep(g, effect, diff)
+        x = _prep(g, cause, diff)
         r = _unit_wald(y, x, K)
         if r is None:
             continue
@@ -67,7 +75,8 @@ def dumitrescu_hurlin(pnl: Panel, cause, effect, K=1):
     if N < 3:
         return None
     Wbar = float(np.mean(Ws))
-    T = float(np.mean(Ts))
+    # formuldeki T, K gecikme dusuldukten sonraki etkin gozlem sayisidir
+    T = float(np.mean(Ts)) - K
     Zbar = np.sqrt(N / (2.0 * K)) * (Wbar - K)
     p_zbar = float(stats.norm.sf(Zbar))
     if T > 2 * K + 5:
@@ -94,12 +103,12 @@ def dumitrescu_hurlin(pnl: Panel, cause, effect, K=1):
     }
 
 
-def pooled_granger(pnl: Panel, cause, effect, K=1):
+def pooled_granger(pnl: Panel, cause, effect, K=1, diff=None):
     """Homojen (havuzlanmis, birim sabit etkili) Granger nedensellik testi."""
     Y, cols_list, gids = [], [], []
     for u, g in pnl.df.groupby(pnl.id_var, sort=False, observed=True):
-        y = g[effect].to_numpy(float)
-        x = g[cause].to_numpy(float)
+        y = _prep(g, effect, diff)
+        x = _prep(g, cause, diff)
         T = y.size
         if T < 2 * K + 4:
             continue
@@ -145,19 +154,26 @@ def pooled_granger(pnl: Panel, cause, effect, K=1):
             "star": star(p), "sig": bool(p < 0.05)}
 
 
-def run_all(pnl: Panel, lags=1, max_vars=6, include_pooled=True):
+def run_all(pnl: Panel, lags=1, max_vars=6, include_pooled=True, orders=None):
+    """
+    orders: {degisken: "I(0)" | "I(1)" | ...}. Verilirse I(0) olmayan seriler
+    birinci farkta kullanilir; duragan olmayan seride Wald dagilimi gecersizdir.
+    """
     variables = pnl.vars[:max_vars]
+    diff = {v: (orders or {}).get(v, "I(0)") != "I(0)" for v in variables}
+    if not any(diff.values()):
+        diff = None
     pairs, pooled = [], []
     for a, b in permutations(variables, 2):
         try:
-            r = dumitrescu_hurlin(pnl, a, b, lags)
+            r = dumitrescu_hurlin(pnl, a, b, lags, diff)
         except Exception:
             r = None
         if r:
             pairs.append(r)
         if include_pooled:
             try:
-                pg = pooled_granger(pnl, a, b, lags)
+                pg = pooled_granger(pnl, a, b, lags, diff)
             except Exception:
                 pg = None
             if pg:
@@ -186,4 +202,5 @@ def run_all(pnl: Panel, lags=1, max_vars=6, include_pooled=True):
         summary.append({"pair": f"{a} – {b}", "relation": rel, "arrow": arrow,
                         "p1": f1["p"], "p2": f2["p"]})
     return {"lags": lags, "pairs": pairs, "pooled": pooled, "summary": summary,
+            "differenced": [v for v in variables if diff and diff[v]],
             "method": "Dumitrescu & Hurlin (2012) heterojen panel nedensellik testi"}

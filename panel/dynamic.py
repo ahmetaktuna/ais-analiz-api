@@ -103,6 +103,27 @@ def _residuals(blocks, b):
     return [(u, dY - dX @ b, dX, Z) for u, dY, dX, Z in blocks]
 
 
+def _persistence_bounds(pnl: Panel):
+    """y_{t-1} katsayisi: (Sabit Etkiler, Havuzlanmis EKK)."""
+    Y, W, G = [], [], []
+    for i, (_, g) in enumerate(pnl.df.groupby(pnl.id_var, sort=False, observed=True)):
+        y = g[pnl.dep].to_numpy(float)
+        X = g[pnl.indep].to_numpy(float)
+        if y.size < 3:
+            continue
+        Y.append(y[1:]); W.append(np.column_stack([y[:-1], X[1:]]))
+        G.append(np.full(y.size - 1, i))
+    if len(Y) < 2:
+        return None
+    Yf, Wf = [], []
+    for y, w in zip(Y, W):
+        Yf.append(y - y.mean()); Wf.append(w - w.mean(axis=0))
+    Yp, Wp = np.concatenate(Y), np.vstack(W)
+    fe = np.linalg.lstsq(np.vstack(Wf), np.concatenate(Yf), rcond=None)[0][0]
+    po = np.linalg.lstsq(np.column_stack([Wp, np.ones(len(Yp))]), Yp, rcond=None)[0][0]
+    return float(fe), float(po)
+
+
 def arellano_bond(pnl: Panel, ylag=1, max_inst=3, twostep=True,
                   time_dummies=False, collapse=True):
     """Arellano-Bond (1991) fark GMM tahmincisi."""
@@ -185,7 +206,12 @@ def arellano_bond(pnl: Panel, ylag=1, max_inst=3, twostep=True,
     # --- Sargan / Hansen
     resf = _residuals(blocks, b)
     Zv = sum(Z.T @ e for _, e, _, Z in resf)
-    sargan = float(Zv @ W1 @ Zv)
+    # Sargan: tek asamali artiklar ve hata varyansi ile olceklenir
+    # (fark alinmis hatada Var = 2*sigma^2)
+    Zv1 = sum(Z.T @ e for _, e, _, Z in res1)
+    e1all = np.concatenate([e for _, e, _, _ in res1])
+    sig2 = float(e1all @ e1all) / max(e1all.size - k, 1) / 2.0
+    sargan = float(Zv1 @ W1 @ Zv1) / sig2 if sig2 > 0 else np.nan
     dfj = int(n_z - k)
     result["sargan"] = {"name": "Sargan Aşırı Tanımlama Testi",
                         "h0": "Araç değişkenler geçerlidir",
@@ -214,9 +240,9 @@ def arellano_bond(pnl: Panel, ylag=1, max_inst=3, twostep=True,
         result["ar"].append({
             "order": order, "stat": f(zst), "p": f(pv),
             "h0": f"Fark alınmış hatalarda {order}. derece otokorelasyon yoktur",
-            "expected": ("Reddedilmesi beklenir (normal)" if order == 1
+            "expected": ("Negatif ve anlamlı olması beklenir" if order == 1
                          else "Reddedilmemelidir"),
-            "ok": bool(pv > 0.05) if order == 2 else True,
+            "ok": bool(pv > 0.05) if order == 2 else bool(zst < 0),
         })
 
     # --- arac degiskenlerin cokluguna dair uyarilar
@@ -230,6 +256,25 @@ def arellano_bond(pnl: Panel, ylag=1, max_inst=3, twostep=True,
     if hp is not None and hp > 0.25 and n_z > N:
         warn.append(f"Hansen J testi p-değeri ({hp}) beklenenden yüksektir; bu durum "
                     "araç değişken enflasyonunun bir göstergesidir.")
+    # Bond (2002): tutarli tahmin, SE (asagi yanli) ile havuzlanmis EKK
+    # (yukari yanli) katsayilari arasinda olmalidir.
+    bnd = _persistence_bounds(pnl) if ylag == 1 else None
+    if bnd:
+        lo, hi = min(bnd), max(bnd)
+        result["persistenceBounds"] = [f(lo), f(hi)]
+        tol = 2 * float(se[0])
+        result["persistenceOk"] = bool(lo - tol <= rho <= hi + tol)
+        if not result["persistenceOk"]:
+            warn.append(f"Arellano-Bond GMM: gecikmeli bağımlı değişken katsayısı ({rho:.3f}) "
+                        f"Sabit Etkiler ile Havuzlanmış EKK tahminlerinin oluşturduğu "
+                        f"makul aralığın ({lo:.3f} – {hi:.3f}) dışındadır; GMM sonuçları "
+                        "güvenilir değildir.")
+    if any(a["order"] == 1 and not a["ok"] for a in result["ar"]):
+        warn.append("Arellano-Bond AR(1) istatistiği beklenen negatif işareti "
+                    "taşımamaktadır; model kurulumu gözden geçirilmelidir.")
+    if hp is not None and hp < 0.05:
+        warn.append("Hansen J testi araç değişkenlerin geçerliliğini reddetmektedir; "
+                    "GMM katsayıları yorumlanmamalıdır.")
     result["warnings"] = warn
     result["instrumentWarning"] = bool(n_z > N)
     return result

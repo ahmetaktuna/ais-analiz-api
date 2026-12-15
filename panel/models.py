@@ -173,7 +173,10 @@ def fit_all(pnl: Panel, effects="entity", cov_type="clustered"):
     # ---- Hausman ---------------------------------------------------------
     out["hausman"] = None
     if re is not None:
-        out["hausman"] = hausman(fe, re, pnl.indep)
+        # Hausman testinin V(FE) - V(RE) farki yalnizca klasik kovaryansla
+        # gecerlidir; kumelenmis kovaryans farki pozitif tanimli olmayabilir.
+        out["hausman"] = hausman(fe_mod.fit(cov_type="unadjusted"),
+                                 re_mod.fit(cov_type="unadjusted"), pnl.indep)
 
     # ---- Model secimi ----------------------------------------------------
     out["selection"] = _select_model(out)
@@ -273,6 +276,10 @@ def hausman(fe_res, re_res, indep):
     B = re_res.params[common].to_numpy(float)
     Vb = fe_res.cov.loc[common, common].to_numpy(float)
     VB = re_res.cov.loc[common, common].to_numpy(float)
+    # ortak hata varyansi (SE modelinden) -> fark matrisi pozitif tanimli kalir
+    s2_fe, s2_re = float(fe_res.s2), float(re_res.s2)
+    if np.isfinite(s2_fe) and np.isfinite(s2_re) and s2_re > 0:
+        VB = VB * (s2_fe / s2_re)
     d = b - B
     D = Vb - VB
     # PSD olmayan farklar icin genellestirilmis ters
